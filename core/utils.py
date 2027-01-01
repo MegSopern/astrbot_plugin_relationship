@@ -8,6 +8,18 @@ from astrbot.core.platform.sources.aiocqhttp.aiocqhttp_message_event import (
 )
 
 
+_CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f\u2028\u2029]")
+_GROUP_NAME_MAX_LENGTH = 100
+
+
+def clean_group_name(name: str | None) -> str:
+    """清洗群名中的控制字符与冒号，避免破坏通知文本的按行解析"""
+    if not isinstance(name, str):
+        return ""
+    cleaned = _CONTROL_CHARS_RE.sub("", name).replace("：", "").strip()
+    return cleaned[:_GROUP_NAME_MAX_LENGTH]
+
+
 def convert_duration_advanced(duration: int) -> str:
     """
     将秒数转换为更友好的时长字符串，如“1天2小时3分钟4秒”

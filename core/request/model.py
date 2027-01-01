@@ -1,6 +1,11 @@
+import asyncio
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from typing import ClassVar, Optional
+
+from astrbot.api import logger
+
+from ..utils import clean_group_name
 
 
 class BaseRequest(ABC):
@@ -49,19 +54,25 @@ class BaseRequest(ABC):
         return cls(**kwargs)  # type: ignore
 
     @classmethod
-    async def from_raw(cls, client, raw) -> Optional["BaseRequest"]:
+    async def from_raw(
+        cls, client, raw, group_name_provider=None
+    ) -> Optional["BaseRequest"]:
         if not isinstance(raw, dict):
             return None
 
         for sub in cls.__subclasses__():
-            req = await sub._from_raw(client, raw)
+            req = await sub._from_raw(
+                client, raw, group_name_provider=group_name_provider
+            )
             if req:
                 return req
         return None
 
     @classmethod
     @abstractmethod
-    async def _from_raw(cls, client, raw: dict) -> Optional["BaseRequest"]:
+    async def _from_raw(
+        cls, client, raw: dict, group_name_provider=None
+    ) -> Optional["BaseRequest"]:
         raise NotImplementedError
 
     @property
@@ -92,14 +103,25 @@ class FriendRequest(BaseRequest):
         return self.user_id
 
     @classmethod
-    async def _from_raw(cls, client, raw: dict) -> Optional["FriendRequest"]:
+    async def _from_raw(
+        cls, client, raw: dict, group_name_provider=None
+    ) -> Optional["FriendRequest"]:
         if not (
             raw.get("post_type") == "request" and raw.get("request_type") == "friend"
         ):
             return None
 
         user_id = raw.get("user_id", 0)
-        info = await client.get_stranger_info(user_id=int(user_id)) or {}
+        info = {}
+        try:
+            info = (
+                await asyncio.wait_for(
+                    client.get_stranger_info(user_id=int(user_id)), timeout=3
+                )
+                or {}
+            )
+        except Exception as e:
+            logger.warning(f"获取好友信息失败: {e}")
 
         return cls(
             nickname=info.get("nickname") or "未知昵称",
@@ -133,7 +155,9 @@ class GroupRequest(BaseRequest):
         return self.inviter_id
 
     @classmethod
-    async def _from_raw(cls, client, raw: dict) -> Optional["GroupRequest"]:
+    async def _from_raw(
+        cls, client, raw: dict, group_name_provider=None
+    ) -> Optional["GroupRequest"]:
         if not (
             raw.get("post_type") == "request"
             and raw.get("request_type") == "group"
@@ -144,13 +168,39 @@ class GroupRequest(BaseRequest):
         inviter_id = raw.get("user_id", 0)
         group_id = raw.get("group_id", 0)
 
-        inviter_info = await client.get_stranger_info(user_id=int(inviter_id)) or {}
-        group_info = await client.get_group_info(group_id=group_id)
+        inviter_info = {}
+        try:
+            inviter_info = (
+                await asyncio.wait_for(
+                    client.get_stranger_info(user_id=int(inviter_id)), timeout=3
+                )
+                or {}
+            )
+        except Exception as e:
+            logger.warning(f"获取邀请人信息失败: {e}")
+
+        group_name = ""
+        for kwargs in ({"group_id": group_id}, {"group_id": group_id, "no_cache": True}):
+            try:
+                group_info = (
+                    await asyncio.wait_for(
+                        client.get_group_info(**kwargs), timeout=3
+                    )
+                    or {}
+                )
+                group_name = clean_group_name(group_info.get("group_name"))
+            except Exception as e:
+                logger.warning(f"获取群信息失败: {e}")
+            if group_name:
+                break
+
+        if not group_name and group_name_provider:
+            group_name = clean_group_name(await group_name_provider(str(group_id)))
 
         return cls(
             inviter_nickname=inviter_info.get("nickname") or "未知昵称",
             inviter_id=str(inviter_id),
-            group_name=group_info.get("group_name") or "未知群名",
+            group_name=group_name or f"未加入群({group_id})",
             group_id=str(group_id),
             flag=raw.get("flag", ""),
             comment=raw.get("comment") or "无",

@@ -1,3 +1,8 @@
+import asyncio
+import json
+import re
+from urllib.parse import parse_qs, urlparse
+
 from aiocqhttp import CQHttp
 
 from astrbot.api import logger
@@ -7,14 +12,88 @@ from astrbot.core.platform.sources.aiocqhttp.aiocqhttp_message_event import (
 
 from ..config import PluginConfig
 from ..forward import ForwardTool
-from ..utils import get_reply_text
+from ..utils import clean_group_name, get_reply_text
 from .decision import RequestDecision
 from .model import BaseRequest, FriendRequest, GroupRequest
+
+_DESC_NAME_RE = re.compile(r"邀请你加入群聊[“\"]([^”\"]+)[”\"]")
+_GROUP_NAME_CACHE_LIMIT = 2000
 
 
 class RequestHandle:
     def __init__(self, config: PluginConfig):
         self.cfg = config
+        self.group_name_cache: dict[str, str] = {}
+
+    def _remember_group_name(self, group_id: str, group_name: str) -> None:
+        self.group_name_cache.pop(group_id, None)
+        self.group_name_cache[group_id] = group_name
+        while len(self.group_name_cache) > _GROUP_NAME_CACHE_LIMIT:
+            self.group_name_cache.pop(next(iter(self.group_name_cache)))
+
+    async def remember_invite_card(self, event: AiocqhttpMessageEvent) -> None:
+        """从私聊邀请卡片中提取并缓存群名"""
+        raw = getattr(event.message_obj, "raw_message", None)
+        if not isinstance(raw, dict):
+            return
+        messages = raw.get("message")
+        if not isinstance(messages, list):
+            return
+        for seg in messages:
+            if not isinstance(seg, dict) or seg.get("type") != "json":
+                continue
+            seg_data = seg.get("data")
+            if not isinstance(seg_data, dict):
+                continue
+            card_str = seg_data.get("data")
+            if not isinstance(card_str, str):
+                continue
+            try:
+                card = json.loads(card_str)
+            except (ValueError, TypeError):
+                continue
+            if not isinstance(card, dict) or card.get("bizsrc") != "qun.invite":
+                continue
+            meta = card.get("meta")
+            news = meta.get("news") if isinstance(meta, dict) else None
+            if not isinstance(news, dict):
+                continue
+            jump_url = news.get("jumpUrl")
+            if not isinstance(jump_url, str):
+                continue
+            try:
+                parsed = urlparse(jump_url)
+            except ValueError:
+                continue
+            if (
+                parsed.scheme != "mqqapi"
+                or parsed.netloc != "group"
+                or parsed.path != "/invite_join"
+            ):
+                continue
+            params = parse_qs(parsed.query)
+            group_id = (params.get("groupcode") or [""])[0]
+            if not group_id.isdigit():
+                continue
+            group_name = clean_group_name((params.get("groupname") or [""])[0])
+            if not group_name:
+                desc = news.get("desc")
+                if isinstance(desc, str):
+                    match = _DESC_NAME_RE.search(desc)
+                    if match:
+                        group_name = clean_group_name(match.group(1))
+            if group_name:
+                self._remember_group_name(group_id, group_name)
+
+    async def resolve_group_name(self, group_id: str) -> str | None:
+        """等待邀请卡片缓存补齐群名"""
+        key = str(group_id)
+        for _ in range(10):
+            cached = self.group_name_cache.get(key)
+            if cached:
+                return cached
+            await asyncio.sleep(0.05)
+        return self.group_name_cache.get(key)
 
     async def handle_cmd(
         self,
@@ -46,7 +125,9 @@ class RequestHandle:
         raw = getattr(event.message_obj, "raw_message", None)
         if not isinstance(raw, dict) or raw.get("post_type") != "request":
             return
-        req = await BaseRequest.from_raw(event.bot, raw)
+        req = await BaseRequest.from_raw(
+            event.bot, raw, group_name_provider=self.resolve_group_name
+        )
         if not req:
             return
         async for msg in self._handle_req(event, req):

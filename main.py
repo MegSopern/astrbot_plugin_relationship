@@ -77,6 +77,12 @@ class RelationshipPlugin(Star):
             yield msg
 
     @filter.platform_adapter_type(PlatformAdapterType.AIOCQHTTP)
+    @filter.event_message_type(filter.EventMessageType.PRIVATE_MESSAGE, priority=10)
+    async def on_invite_card(self, event: AiocqhttpMessageEvent):
+        """缓存私聊加群邀请卡片中的群名"""
+        await self.request.remember_invite_card(event)
+
+    @filter.platform_adapter_type(PlatformAdapterType.AIOCQHTTP)
     async def on_request(self, event: AiocqhttpMessageEvent):
         """监听好友申请或群邀请"""
         async for msg in self.request.handle_raw(event):
